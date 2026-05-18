@@ -29,6 +29,7 @@ VIDEOS_PER_HASHTAG = 15
 MAX_DOWNLOADS_PER_RUN = 10
 MAX_PARALLEL_DOWNLOADS = 3
 MAX_DURATION_SEC = 59
+MIN_LIKES = 10000
 MAX_UPLOAD_RETRIES = 3
 
 DOWNLOAD_DIR = Path("./tiktok_downloads")
@@ -448,6 +449,10 @@ def download_worker(entry):
             dur = info.get("duration", 0) or 0
             if dur > MAX_DURATION_SEC:
                 return {"status": "SKIPPED", "id": vid_id, "msg": f"Too long ({dur}s)"}
+                
+            likes = info.get("like_count") or 0
+            if likes < MIN_LIKES:
+                return {"status": "SKIPPED", "id": vid_id, "msg": f"Too few likes ({likes})"}
                 
             thumb_url = info.get("thumbnail")
             thumb_hash = compute_thumb_hash(thumb_url)
