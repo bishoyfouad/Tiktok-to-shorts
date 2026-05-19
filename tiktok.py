@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TikTok -> YouTube Shorts Auto-Pipeline (v3.1 - Lazy Scraping, Smart Dedup, Retries)
+TikTok -> YouTube Shorts Auto-Pipeline (v3.2 - Content ID Evasion via FFmpeg)
 
 SETUP
 1. Run: python tiktok_to_shorts.py
@@ -25,12 +25,22 @@ SEARCH_HASHTAGS = [
     "facts", "storytime", "oddlysatisfying",
 ]
 
+# Creators to ignore (do not include the @ symbol)
+BLOCKED_CREATORS = [
+    "spam_account123",
+    "annoying_creator",
+]
+
 VIDEOS_PER_HASHTAG = 15
 MAX_DOWNLOADS_PER_RUN = 10
 MAX_PARALLEL_DOWNLOADS = 3
 MAX_DURATION_SEC = 59
 MIN_LIKES = 10000
 MAX_UPLOAD_RETRIES = 3
+
+# --- Content ID Evasion Settings ---
+EVADE_CONTENT_ID = True
+SPEED_MULTIPLIER = 1.05  # 1.05 = 5% faster (standard for evading detection without sounding weird)
 
 DOWNLOAD_DIR = Path("./tiktok_downloads")
 LOG_DIR = Path("./logs")
@@ -74,13 +84,15 @@ for pkg, imp in [
     ("selenium",         "selenium"),
     ("ImageHash",        "imagehash"),
     ("Pillow",           "PIL"),
-    ("requests",         "requests")
+    ("requests",         "requests"),
+    ("imageio-ffmpeg",   "imageio_ffmpeg")  # Auto-installs a standalone FFmpeg binary!
 ]:
     _ensure(pkg, imp)
 
 import yt_dlp
 import requests
 import imagehash
+import imageio_ffmpeg
 from PIL import Image
 from io import BytesIO
 from langdetect import detect, LangDetectException
@@ -90,6 +102,12 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.keys import Keys
+
+# Get path to the standalone FFmpeg executable that imageio-ffmpeg downloaded
+FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+
+# Normalize blocked creators list to lowercase
+BLOCKED_CREATORS = [c.lower() for c in BLOCKED_CREATORS]
 
 # ================================================================
 #  HELPER FUNCTIONS & DATABASE
@@ -307,6 +325,14 @@ def get_local_candidates():
         uploaded_ids = {row[0] for row in conn.execute("SELECT vid_id FROM uploads").fetchall()}
 
     for fp in DOWNLOAD_DIR.glob("*.mp4"):
+        # Ignore raw unedited files left over from a previous crash
+        if fp.name.endswith("_raw.mp4"):
+            try:
+                fp.unlink()
+            except Exception:
+                pass
+            continue
+            
         vid_id = fp.stem
 
         if vid_id in uploaded_ids:
@@ -317,9 +343,19 @@ def get_local_candidates():
                 pass
             continue
 
-        logging.info(f"  [CACHE] Queuing existing local video: {fp.name}")
         cached = cache_get(vid_id)
         username = cached["username"] if cached else ""
+        
+        clean_username = username.replace("@", "").lower() if username else ""
+        if clean_username in BLOCKED_CREATORS:
+            logging.info(f"  [CLEANUP] Deleting {fp.name} (from blocked creator: {username})")
+            try:
+                fp.unlink()
+            except Exception:
+                pass
+            continue
+
+        logging.info(f"  [CACHE] Queuing existing local video: {fp.name}")
 
         local_candidates.append({
             "id": vid_id,
@@ -366,14 +402,20 @@ def scrape_hashtag_with_selenium(driver, tag, limit, report_data):
                 if not vid_id_match: continue
                 vid_id = vid_id_match.group(1)
                 
+                username_match = re.search(r'(@[\w.-]+)', vid_url)
+                username = username_match.group(1) if username_match else ""
+                clean_username = username.replace("@", "").lower() if username else ""
+                
+                # Check blocked creators first
+                if clean_username in BLOCKED_CREATORS:
+                    report_data.append({"status": "SKIPPED", "id": vid_id, "msg": f"Blocked creator: {username}", "hash": ""})
+                    continue
+                
                 # Deduplicate immediately to save downstream processing
                 is_dup, msg = check_duplicate(vid_id)
                 if is_dup:
                     report_data.append({"status": "SKIPPED", "id": vid_id, "msg": f"Scrape check: {msg}", "hash": ""})
                     continue
-                
-                username_match = re.search(r'(@[\w.-]+)', vid_url)
-                username = username_match.group(1) if username_match else ""
                 
                 # Append raw without fetching the title page (Lazy mode)
                 results.append({"id": vid_id, "url": vid_url, "tag": tag, "username": username, "description": ""})
@@ -424,22 +466,29 @@ def resolve_single_title(driver, c):
     return desc
 
 # ================================================================
-#  PARALLEL DOWNLOAD PHASE
+#  PARALLEL DOWNLOAD PHASE (WITH FFMPEG)
 # ================================================================
 
 def download_worker(entry):
     vid_id = entry["id"]
-    filepath = DOWNLOAD_DIR / f"{vid_id}.mp4"
+    final_filepath = DOWNLOAD_DIR / f"{vid_id}.mp4"
+    raw_filepath = DOWNLOAD_DIR / f"{vid_id}_raw.mp4"
     
-    if filepath.exists():
-        return {"status": "SUCCESS", "id": vid_id, "file": filepath, "entry": entry, "hash": "cached"}
+    is_dup, msg = check_duplicate(vid_id)
+    if is_dup:
+        return {"status": "SKIPPED", "id": vid_id, "msg": msg}
+    
+    if final_filepath.exists():
+        return {"status": "SUCCESS", "id": vid_id, "file": final_filepath, "entry": entry, "hash": "cached"}
 
     ydl_opts = {
-        "outtmpl": str(DOWNLOAD_DIR / f"{vid_id}.%(ext)s"),
+        # Save as _raw.mp4 if we need to process it, otherwise save directly as .mp4
+        "outtmpl": str(raw_filepath) if EVADE_CONTENT_ID else str(final_filepath),
         "format": "mp4/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "merge_output_format": "mp4",
         "quiet": True,
         "no_warnings": True,
+        "cookiesfrombrowser": ("brave",),
     }
 
     try:
@@ -462,11 +511,36 @@ def download_worker(entry):
             if is_dup:
                 return {"status": "SKIPPED", "id": vid_id, "msg": msg, "hash": thumb_hash}
             
-            # NOTE: Language validation is deferred to the main thread since we haven't resolved titles yet.
+            # Download the video
             ydl.download([entry["url"]])
             
-            if filepath.exists():
-                return {"status": "SUCCESS", "id": vid_id, "file": filepath, "entry": entry, "hash": thumb_hash}
+            # --- FFMPEG CONTENT ID EVASION ---
+            if EVADE_CONTENT_ID and raw_filepath.exists():
+                logging.info(f"  [ffmpeg] Shifting speed/pitch ({SPEED_MULTIPLIER}x) for {vid_id}...")
+                pts_mult = 1.0 / SPEED_MULTIPLIER
+                
+                # atempo speeds up audio to match the video speedup without distorting voices too much.
+                # setpts adjusts the video frame timestamps so they play faster.
+                cmd = [
+                    FFMPEG_EXE, "-y", "-i", str(raw_filepath),
+                    "-filter_complex", f"[0:v]setpts={pts_mult:.5f}*PTS,hflip[v];[0:a]atempo={SPEED_MULTIPLIER},asetrate=44100*1.03,aresample=44100[a]",
+                    "-map", "[v]", "-map", "[a]",
+                    "-c:v", "libx264", "-crf", "23", "-preset", "fast",
+                    "-c:a", "aac", "-b:a", "128k",
+                    str(final_filepath)
+                ]
+                
+                try:
+                    # Run FFmpeg silently in the background
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                    # Clean up the original unmodified file
+                    raw_filepath.unlink()
+                except Exception as e:
+                    logging.error(f"  [ffmpeg] Failed to process {vid_id}: {e}")
+                    return {"status": "ERROR", "id": vid_id, "msg": "FFmpeg processing failed"}
+            
+            if final_filepath.exists():
+                return {"status": "SUCCESS", "id": vid_id, "file": final_filepath, "entry": entry, "hash": thumb_hash}
                 
     except Exception as e:
         return {"status": "ERROR", "id": vid_id, "msg": f"Download failed: {str(e)[:50]}"}
@@ -479,6 +553,15 @@ def download_worker(entry):
 
 def upload_short(driver, filepath, title, description):
     logging.info(f"\n[youtube] uploading: {filepath.name}")
+    
+    # Force a hard reset to clear any stuck modals from failed retries
+    driver.get("about:blank")
+    try:
+        WebDriverWait(driver, 1).until(EC.alert_is_present())
+        driver.switch_to.alert.accept()
+    except:
+        pass
+        
     driver.get("https://studio.youtube.com")
     human_sleep(2, 4)
 
@@ -505,10 +588,13 @@ def upload_short(driver, filepath, title, description):
         t = WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.XPATH, '//*[@id="title-textarea"]//*[@id="textbox"]')))
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", t)
         human_sleep(1, 2)
-        t.click()
-        t.send_keys(Keys.CONTROL + "a", Keys.BACKSPACE)
-        human_sleep(0.5, 1)
-        t.send_keys(title)
+        
+        # Force-inject text via JS to bypass invisible overlays intercepting clicks
+        driver.execute_script("""
+            arguments[0].focus();
+            arguments[0].textContent = arguments[1];
+            arguments[0].dispatchEvent(new Event('input', { bubbles: true }));
+        """, t, title)
     except Exception as e:
         logging.warning("  WARNING - title failure")
 
@@ -517,10 +603,12 @@ def upload_short(driver, filepath, title, description):
         d = WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.XPATH, '//*[@id="description-textarea"]//*[@id="textbox"]')))
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", d)
         human_sleep(1, 2)
-        d.click()
-        d.send_keys(Keys.CONTROL + "a", Keys.BACKSPACE)
-        human_sleep(0.5, 1)
-        d.send_keys(description)
+        
+        driver.execute_script("""
+            arguments[0].focus();
+            arguments[0].textContent = arguments[1];
+            arguments[0].dispatchEvent(new Event('input', { bubbles: true }));
+        """, d, description)
     except Exception as e:
         pass
 
@@ -622,7 +710,7 @@ def main():
                         
                     res = future.result()
                     if res["status"] == "SUCCESS":
-                        logging.info(f"  [✓] Downloaded/Cached: {res['id']}")
+                        logging.info(f"  [✓] Downloaded/Cached/Processed: {res['id']}")
                         
                         entry = res["entry"]
                         desc = resolve_single_title(driver, entry)
